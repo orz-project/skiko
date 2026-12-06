@@ -1,0 +1,197 @@
+name: Release Skiko Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a GitHub Release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x64:
+    name: Build and Test Linux x64
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Setup prerequisites
+        uses: ./.github/actions/setup-prerequisites
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          release_version=$(sed -n 's/^skiko\.release\.version=//p' skiko/gradle.properties | tr -d '\r' | tail -n 1)
+          release_revision=$(sed -n 's/^skiko\.release\.revision=//p' skiko/gradle.properties | tr -d '\r' | tail -n 1)
+          if [[ ! "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid skiko.release.version in skiko/gradle.properties: '$release_version'" >&2
+            exit 1
+          fi
+          if [[ ! "$release_revision" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid skiko.release.revision in skiko/gradle.properties: '$release_revision'" >&2
+            exit 1
+          fi
+          echo "version=${release_version}-r${release_revision}" >> "$GITHUB_OUTPUT"
+
+      - name: Run zero-copy interop unit tests
+        uses: ./.github/actions/docker-skiko-run
+        with:
+          image_name: linux-compat
+          virtual-display: true
+          command: |
+            ./gradlew -p skiko --no-daemon --stacktrace \
+              -Pskiko.awt.enabled=true \
+              -Dskiko.test.onci=true \
+              -Dskiko.test.performance.enabled=false \
+              :awtTest \
+              --tests org.jetbrains.skia.ZeroCopyGpuInteropTest \
+              --tests org.jetbrains.skiko.DirectSceneScreenshotTest \
+              --tests org.jetbrains.skiko.GpuHostLifecycleListenersTest \
+              --tests org.jetbrains.skiko.ZeroCopyHostInteropTest \
+              --tests org.jetbrains.skiko.ZeroCopyVulkanValidationTest \
+              --tests org.jetbrains.skia.VulkanInteropTest
+
+      - name: Assemble Linux x64 release artifacts
+        uses: ./.github/actions/docker-skiko-run
+        with:
+          image_name: linux-compat
+          command: |
+            ./gradlew -p skiko --no-daemon --stacktrace \
+              -Pskiko.awt.enabled=true \
+              -Pskiko.arch=x64 \
+              assembleIvyRelease \
+              -Pdeploy.version="${{ steps.ver.outputs.version }}" \
+              -Pdeploy.release=true
+
+      - name: Verify no hard Wayland, Vulkan, DRM, or XKB dependencies
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          runtime_jar="skiko/build/ivy-release/$RELEASE_VERSION/skiko-awt-runtime-linux-x64-$RELEASE_VERSION.jar"
+          native_library=$(mktemp)
+          unzip -p "$runtime_jar" libskiko-linux-x64.so > "$native_library"
+          dynamic_section=$(readelf --dynamic "$native_library")
+          if grep -E '\(NEEDED\).*\[lib(wayland|vulkan|drm|xkbcommon|SDL3)' <<< "$dynamic_section"; then
+            echo "Forbidden direct shared-library dependency in $runtime_jar" >&2
+            exit 1
+          fi
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: skiko-linux-x64
+          path: skiko/build/ivy-release/${{ steps.ver.outputs.version }}/*
+          if-no-files-found: error
+
+  build-windows-x64:
+    name: Build and Test Windows x64
+    runs-on: windows-2025
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v6
+        with:
+          java-version: '21'
+          distribution: 'corretto'
+
+      - name: Setup prerequisites
+        uses: ./.github/actions/setup-prerequisites
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          release_version=$(sed -n 's/^skiko\.release\.version=//p' skiko/gradle.properties | tr -d '\r' | tail -n 1)
+          release_revision=$(sed -n 's/^skiko\.release\.revision=//p' skiko/gradle.properties | tr -d '\r' | tail -n 1)
+          if [[ ! "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid skiko.release.version in skiko/gradle.properties: '$release_version'" >&2
+            exit 1
+          fi
+          if [[ ! "$release_revision" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid skiko.release.revision in skiko/gradle.properties: '$release_revision'" >&2
+            exit 1
+          fi
+          echo "version=${release_version}-r${release_revision}" >> "$GITHUB_OUTPUT"
+
+      - name: Run zero-copy interop unit tests
+        shell: bash
+        run: |
+          ./gradlew -p skiko --no-daemon --stacktrace \
+            -Pskiko.awt.enabled=true \
+            -Dskiko.test.onci=true \
+            -Dskiko.test.performance.enabled=false \
+            :awtTest \
+            --tests 'org.jetbrains.skia.ZeroCopyGpuInteropTest' \
+            --tests 'org.jetbrains.skiko.DirectSceneScreenshotTest' \
+            --tests 'org.jetbrains.skiko.GpuHostLifecycleListenersTest' \
+            --tests 'org.jetbrains.skiko.ZeroCopyHostInteropTest' \
+            --tests 'org.jetbrains.skiko.Direct3DSceneResizeTest' \
+            --tests 'org.jetbrains.skia.VulkanInteropTest'
+
+      - name: Assemble Windows x64 release artifacts
+        shell: bash
+        run: |
+          ./gradlew -p skiko --no-daemon --stacktrace \
+            -Pskiko.awt.enabled=true \
+            -Pskiko.arch=x64 \
+            assembleIvyRelease \
+            -Pdeploy.version="${{ steps.ver.outputs.version }}" \
+            -Pdeploy.release=true
+
+      - name: Upload Windows runtime artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: skiko-windows-x64
+          path: skiko/build/ivy-release/${{ steps.ver.outputs.version }}/skiko-awt-runtime-windows-x64-*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - build-linux-x64
+      - build-windows-x64
+    runs-on: ubuntu-26.04
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum --strict -c -- *.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-linux-x64.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --target "$COMMIT" \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi

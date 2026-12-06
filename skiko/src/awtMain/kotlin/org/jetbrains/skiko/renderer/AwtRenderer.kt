@@ -1,8 +1,11 @@
 package org.jetbrains.skiko.renderer
 
 import kotlinx.coroutines.runBlocking
+import org.jetbrains.skia.Bitmap
 import org.jetbrains.skiko.*
 import org.jetbrains.skiko.SkiaLayerAnalytics.DeviceAnalytics
+import org.jetbrains.skiko.gpu.GpuHostContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Implementations must call [onDeviceChosen] and then [onContextInit] during initialization;
@@ -124,6 +127,25 @@ internal abstract class AwtRenderer(
      * is driving a live resize.
      */
     open val presentsOnResize: Boolean get() = false
+
+    /**
+     * Whether this renderer supports executing [SkiaLayer.gpuScenePlaybackHook] directly on its
+     * live GPU canvas and [DirectContext] instead of recording an intermediate `Picture`.
+     */
+    open val supportsDirectGpuScenePlayback: Boolean get() = false
+
+    /**
+     * Current host GPU context exposed by this renderer once initialized, or `null` otherwise.
+     */
+    open val gpuHostContext: GpuHostContext? get() = null
+
+    /** Captures a direct GPU scene on demand, or returns `null` when unavailable. Called on the EDT. */
+    open fun screenshot(): Bitmap? = null
+
+    internal companion object {
+        private val generationCounter = AtomicLong(0L)
+        fun nextDeviceGeneration(): Long = generationCounter.incrementAndGet()
+    }
 
     /**
      * Releases every native and Skia resource this backend owns. [isDisposed] is already `true` when it runs.

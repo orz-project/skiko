@@ -59,6 +59,7 @@ import org.jetbrains.skiko.build.cpp.CompileSkikoObjCTask
 import org.jetbrains.skiko.build.cpp.findWindowsSdkPaths
 import org.jetbrains.skiko.build.dependencies.SkikoDependencyScope
 import org.jetbrains.skiko.build.dependencies.registerAdditionalLibraries
+import org.jetbrains.skiko.build.publishing.AssembleIvyReleaseTask
 import org.jetbrains.skiko.build.publishing.declarePublications
 import org.jetbrains.skiko.build.utils.Arch
 import org.jetbrains.skiko.build.utils.OS
@@ -66,6 +67,7 @@ import org.jetbrains.skiko.build.utils.SkikoArtifacts
 import org.jetbrains.skiko.build.utils.SkikoProperties
 import org.jetbrains.skiko.build.utils.hostOs
 import org.jetbrains.skiko.build.utils.joinToTitleCamelCase
+import org.jetbrains.skiko.build.utils.targetId
 import org.jetbrains.skiko.build.utils.wasmImports
 
 plugins {
@@ -263,8 +265,9 @@ allprojects {
 }
 
 repositories {
-    mavenCentral {
-        url = uri("https://cache-redirector.jetbrains.com/maven-central")
+    mavenCentral()
+    maven {
+        url = uri("https://repo1.maven.org/maven2")
     }
     google()
 }
@@ -588,6 +591,28 @@ tasks.register("printSkiaVersion") {
     description = "Print resolved Skia version"
     doLast {
         println(skiko.skiaVersionFromEnvOrProperties)
+    }
+}
+
+if (supportAwt) {
+    val ivyDeployVersion = skiko.deployVersion
+    val runtimeTargetSuffix = joinToTitleCamelCase(hostOs.id, skiko.targetArch.id)
+    val runtimeArtifactId = "skiko-awt-runtime-${targetId(hostOs, skiko.targetArch)}"
+
+    tasks.register<AssembleIvyReleaseTask>("assembleIvyRelease") {
+        group = "publishing"
+        description = "Assemble flat Gradle Ivy release artifacts, POMs, Ivy XML descriptors, and SHA-256 checksums."
+
+        dependsOn(
+            "publishAwtPublicationToBuildRepoRepository",
+            "publishKotlinMultiplatformPublicationToBuildRepoRepository",
+            ":runtime-publications:publishSkikoJvmRuntime${runtimeTargetSuffix}PublicationToBuildRepoRepository",
+        )
+
+        buildRepoOrgDir.set(layout.buildDirectory.dir("repo/org/jetbrains/skiko"))
+        outputDir.set(layout.buildDirectory.dir("ivy-release/$ivyDeployVersion"))
+        artifactIds.set(listOf("skiko", "skiko-awt", runtimeArtifactId))
+        deployVersion.set(ivyDeployVersion)
     }
 }
 

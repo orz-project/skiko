@@ -3,7 +3,12 @@ package org.jetbrains.skiko.renderer
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.*
 import org.jetbrains.skiko.*
+import org.jetbrains.skiko.gpu.D3D12HostContext
+import org.jetbrains.skiko.gpu.DeviceLostRenderException
+import org.jetbrains.skiko.gpu.GpuScenePlaybackHook
+import org.jetbrains.skiko.gpu.isD3D12DeviceRemoved
 import org.jetbrains.skiko.graphicapi.DxgiFormat
+import java.awt.EventQueue
 
 internal class Direct3DRenderer(
     layer: SkiaLayer,
@@ -11,7 +16,11 @@ internal class Direct3DRenderer(
     private val properties: SkiaLayerProperties
 ) : AwtRenderer(layer, analytics, GraphicsApi.DIRECT3D) {
 
-    private var drawLock = Any()
+    private val drawLock = Any()
+    private var drawingFrame = false
+    private var capturingScreenshot = false
+    private var capturedBitmap: Bitmap? = null
+    private var pendingPresentVsync: Boolean? = null
     private var isSwapChainInitialized = false
 
     // Native LiveResizeState, 0 if the hook isn't installed.
@@ -53,6 +62,27 @@ internal class Direct3DRenderer(
                 "Total VRAM: ${adapterMemorySize / 1024 / 1024} MB\n"
 
     override val presentsOnResize: Boolean get() = true
+    override val supportsDirectGpuScenePlayback: Boolean get() = true
+
+    override fun screenshot(): Bitmap? = synchronized(drawLock) {
+        if (isDisposed || drawingFrame || capturingScreenshot) return null
+        capturingScreenshot = true
+        try {
+            // FLIP_DISCARD does not preserve pixels after Present. Capture a fresh frame before presenting it.
+            layer.renderImmediately()
+            capturedBitmap.also { capturedBitmap = null }
+        } finally {
+            capturingScreenshot = false
+            capturedBitmap?.close()
+            capturedBitmap = null
+        }
+    }
+
+    private val deviceGeneration = nextDeviceGeneration()
+    private val hostContextLock = Any()
+    @Volatile
+    override var gpuHostContext: D3D12HostContext? = null
+        private set
 
     private var context: DirectContext? = null
     private val bufferCount = 2
@@ -62,43 +92,80 @@ internal class Direct3DRenderer(
     private var canvas: Canvas? = null
     private var currentWidth = 0
     private var currentHeight = 0
-    private fun isSurfacesNull() = surfaces.all { it == null }
 
     init {
         onContextInit()
     }
 
-    override fun releaseResources() = synchronized(drawLock) {
-        if (liveResizeInstalled) {
-            uninstallLiveResizeHook(liveResizeHandle)
-            liveResizeHandle = 0L
+    override fun releaseResources() {
+        var failure: Throwable? = null
+        fun dispose(action: () -> Unit) {
+            try {
+                action()
+            } catch (caught: Throwable) {
+                val first = failure
+                if (first == null) failure = caught
+                else if (first !== caught) first.addSuppressed(caught)
+            }
         }
-        disposeSurfaces()
-        context?.close()
-        context = null
-        disposeDevice(device)
-        device = 0L
+        val currentHost = synchronized(hostContextLock) {
+            gpuHostContext.also { gpuHostContext = null }
+        }
+        if (currentHost != null) {
+            dispose { currentHost.retireNativeState() }
+            dispose { layer.notifyGpuHostContextDisposing(deviceGeneration) }
+        }
+
+        // The swap chain must be destroyed before another renderer can present to this HWND.
+        synchronized(drawLock) {
+            pendingPresentVsync = null
+            if (liveResizeInstalled) {
+                dispose { uninstallLiveResizeHook(liveResizeHandle) }
+                liveResizeHandle = 0L
+            }
+            dispose { if (!isDeviceRemoved()) waitForQueueIdle(device) }
+            dispose { if (isDeviceRemoved()) context?.abandon() }
+            dispose { disposeSurfaces() }
+            dispose { context?.close() }
+            context = null
+            dispose { disposeDevice(device) }
+            device = 0L
+        }
+        failure?.let { throw it }
     }
 
     // An async EDT present would race the synchronous render on the toolkit thread.
     override fun requestPlatformDrivenFrame() = postLiveResizeRender(liveResizeHandle)
 
     override suspend fun LayerDrawScope.renderFrame(immediate: Boolean) {
-        if (immediate) {
-            drawAndSwap(withVsync = SkikoProperties.windowsWaitForVsyncOnRedrawImmediately)
+        val hook = layer.pendingDirectSceneHook
+        val withVsync = if (immediate) SkikoProperties.windowsWaitForVsyncOnRedrawImmediately else properties.isVsyncEnabled
+        if (hook != null) {
+            // Compose draws on the EDT. Present may wait for vsync, so scheduled frames present off the EDT.
+            synchronized(drawLock) {
+                if (!drawFrame(hook)) return
+                pendingPresentVsync = withVsync
+                if (immediate) presentPendingFrame()
+            }
+            if (!immediate) withContext(dispatcherToBlockOn) {
+                synchronized(drawLock) { presentPendingFrame() }
+            }
+        } else if (immediate) {
+            drawAndSwap(withVsync)
         } else {
             withContext(dispatcherToBlockOn) {
-                drawAndSwap(withVsync = properties.isVsyncEnabled)
+                drawAndSwap(withVsync)
             }
         }
     }
 
-    private fun LayerDrawScope.drawAndSwap(withVsync: Boolean, waitForComposition: Boolean = false) {
+    private fun LayerDrawScope.drawAndSwap(
+        withVsync: Boolean,
+        waitForComposition: Boolean = false,
+        hook: GpuScenePlaybackHook? = null,
+    ) {
         synchronized(drawLock) {
-            if (isDisposed) {
-                return
-            }
-            drawFrame()
+            if (!drawFrame(hook)) return
             if (waitForComposition) {
                 waitForComposition()
             }
@@ -106,11 +173,67 @@ internal class Direct3DRenderer(
         }
     }
 
-    private fun LayerDrawScope.drawFrame() {
-        if (!ensureContext()) {
-            throw RenderException("Cannot init graphic Direct3D context")
+    private fun presentPendingFrame() {
+        val withVsync = pendingPresentVsync ?: return
+        pendingPresentVsync = null
+        if (!isDisposed) swap(withVsync)
+    }
+
+    private fun LayerDrawScope.drawFrame(hook: GpuScenePlaybackHook?): Boolean {
+        if (isDisposed || drawingFrame) return false
+        drawingFrame = true
+        try {
+            if (isDeviceRemoved()) {
+                throw DeviceLostRenderException("Direct3D device removed before drawing")
+            }
+            // A synchronous redraw can run before the worker picks up a scheduled present.
+            presentPendingFrame()
+            ensureContext()
+            if (isDisposed) return false
+            initSurface()
+            renderScene(hook)
+            if (capturingScreenshot && !isDisposed) {
+                capturedBitmap = captureSurface()
+            }
+            return !isDisposed
+        } catch (e: RenderException) {
+            if (!isDisposed && e !is DeviceLostRenderException && isDeviceRemoved()) {
+                throw DeviceLostRenderException("Direct3D device removed while drawing the frame", e)
+            }
+            throw e
+        } finally {
+            drawingFrame = false
         }
-        initSurface()
+    }
+
+    private fun renderScene(hook: GpuScenePlaybackHook?) {
+        if (hook != null) {
+            val hostCtx = checkNotNull(gpuHostContext)
+            val activeSurface = checkNotNull(surface)
+            layer.renderDirectGpuScene(
+                hook = hook,
+                hostContext = hostCtx,
+                surface = activeSurface,
+                canvas = checkNotNull(canvas),
+                widthPx = currentWidth.coerceAtLeast(1),
+                heightPx = currentHeight.coerceAtLeast(1),
+                flush = {
+                    if (!hostCtx.directContext.flushSurfaceForPresent(activeSurface)) {
+                        throw RenderException("Failed to flush a Direct3D GPU scene")
+                    }
+                },
+                submit = {
+                    val submitted = hostCtx.directContext.submitGpuWork()
+                    if (isDeviceRemoved()) {
+                        throw DeviceLostRenderException("Direct3D device removed during GPU scene submit")
+                    }
+                    if (!submitted) {
+                        throw RenderException("Failed to submit a Direct3D GPU scene")
+                    }
+                },
+            )
+            return
+        }
         canvas?.runRestoringState {
             clear(Color.TRANSPARENT)
             layer.draw(this)
@@ -118,22 +241,46 @@ internal class Direct3DRenderer(
         flushFrame()
     }
 
-    private fun ensureContext(): Boolean {
+    private fun ensureContext() {
         if (context == null) {
             try {
+                val d3dDevicePtr = getDirectXDevice(device)
+                val queuePtr = getDirectXCommandQueue(device)
                 val newContext = DirectContext.makeDirect3D(
                     adapter,
-                    getDirectXDevice(device),
-                    getDirectXCommandQueue(device)
+                    d3dDevicePtr,
+                    queuePtr
                 )
                 context = newContext
+                val hostCtx = D3D12HostContext(
+                    deviceGeneration = deviceGeneration,
+                    directContext = newContext,
+                    adapterPtr = adapter,
+                    devicePtr = d3dDevicePtr,
+                    commandQueuePtr = queuePtr,
+                )
+                val published = synchronized(hostContextLock) {
+                    if (isDisposed) {
+                        false
+                    } else {
+                        gpuHostContext = hostCtx
+                        true
+                    }
+                }
+                if (!published) {
+                    hostCtx.retireNativeState()
+                    return
+                }
                 onContextInitialized(newContext, layer.properties.gpuResourceCacheLimit) { renderInfo }
+                if (EventQueue.isDispatchThread()) {
+                    layer.notifyGpuHostContextReady(hostCtx)
+                } else {
+                    EventQueue.invokeLater { layer.notifyGpuHostContextReady(hostCtx) }
+                }
             } catch (e: Exception) {
-                Logger.warn(e) { "Failed to create Skia Direct3D context!" }
-                return false
+                throw RenderException("Cannot initialize the Skia Direct3D context", e)
             }
         }
-        return true
     }
 
     private fun LayerDrawScope.initSurface() {
@@ -145,11 +292,24 @@ internal class Direct3DRenderer(
         val width = scaledLayerWidth.coerceAtLeast(1)
         val height = scaledLayerHeight.coerceAtLeast(1)
 
-        if (isSizeChanged(width, height) || isSurfacesNull()) {
+        if (width != currentWidth || height != currentHeight || surface == null) {
             disposeSurfaces()
-            context.flush()
 
-            val justInitialized = changeSize(width, height)
+            if (isSwapChainInitialized) {
+                // Ganesh's submitted command lists retain the old back buffers until recycled.
+                context.flush().submit(syncCpu = true)
+                resizeBuffers(device, width, height)
+            } else {
+                initFence(device)
+                initSwapChain(
+                    device = device,
+                    width = width,
+                    height = height,
+                    transparency = layer.transparency,
+                    preferNoneScaling = liveResizeInstalled
+                )
+                isSwapChainInitialized = true
+            }
             val surfaceProps = SurfaceProps(pixelGeometry = pixelGeometry)
             for (backBufferIndex in 0 until bufferCount) {
                 val renderTarget = BackendRenderTarget.makeDirect3D(
@@ -171,27 +331,49 @@ internal class Direct3DRenderer(
                 ) ?: throw RenderException("Cannot create surface")
             }
 
-            if (justInitialized) {
-                initFence(device)
-            }
+            currentWidth = width
+            currentHeight = height
         }
         val backBufferIndex = getBufferIndex(device)
         surface = surfaces[backBufferIndex]
         canvas = surface!!.canvas
     }
 
-    private fun isSizeChanged(width: Int, height: Int): Boolean {
-        if (width != currentWidth || height != currentHeight) {
-            currentWidth = width
-            currentHeight = height
-            return true
-        }
-        return false
-    }
-
     private fun flushFrame() {
         val surface = surface ?: return
         surface.flushAndSubmit(syncCpu = true)
+    }
+
+    private fun captureSurface(): Bitmap? {
+        val surface = surface ?: return null
+        val context = context ?: return null
+        if (isDeviceRemoved()) throw DeviceLostRenderException("Direct3D device removed before screenshot")
+        val bitmap = Bitmap()
+        try {
+            val info = ImageInfo(ColorInfo(ColorType.BGRA_8888, ColorAlphaType.PREMUL, ColorSpace.sRGB), currentWidth, currentHeight)
+            if (!bitmap.allocPixels(info)) {
+                bitmap.close()
+                return null
+            }
+            val pixelsRead = try {
+                surface.readPixels(bitmap, 0, 0)
+            } finally {
+                // Readback transitions the swap-chain resource away from PRESENT.
+                val flushed = context.flushSurfaceForPresent(surface)
+                val submitted = flushed && context.submitGpuWork()
+                if (isDeviceRemoved()) throw DeviceLostRenderException("Direct3D device removed during screenshot")
+                if (!submitted) throw RenderException("Failed to restore the Direct3D surface after screenshot")
+            }
+            if (!pixelsRead) {
+                bitmap.close()
+                return null
+            }
+            bitmap.setImmutable()
+            return bitmap
+        } catch (failure: Throwable) {
+            bitmap.close()
+            throw failure
+        }
     }
 
     private fun disposeSurfaces() {
@@ -205,28 +387,24 @@ internal class Direct3DRenderer(
         canvas = null
     }
 
-    private fun changeSize(width: Int, height: Int): Boolean {
-        return if (!isSwapChainInitialized) {
-            initSwapChain(
-                device = device,
-                width = width,
-                height = height,
-                transparency = layer.transparency,
-                preferNoneScaling = liveResizeInstalled
-            )
-            isSwapChainInitialized = true
-            true
-        } else {
-            resizeBuffers(device, width, height)
-            false
-        }
-    }
+    private fun isDeviceRemoved(): Boolean = isD3D12DeviceRemoved(getDirectXDevice(device))
 
     private fun swap(withVsync: Boolean) {
         if (!isSwapChainInitialized) {
             return
         }
-        swap(device, withVsync)
+        try {
+            swap(device, withVsync)
+        } catch (e: RenderException) {
+            if (isDeviceRemoved()) {
+                throw DeviceLostRenderException("Direct3D device removed during swap", e)
+            }
+            throw e
+        }
+        if (isDeviceRemoved()) {
+            throw DeviceLostRenderException("Direct3D device removed after swap")
+        }
+        gpuHostContext?.markPresented()
     }
 
     // Called from native code
@@ -274,7 +452,8 @@ internal class Direct3DRenderer(
         if (isDisposed) return // may be disposed in user code, during `update`
         drawAndSwap(
             withVsync = !isResizeFrame,
-            waitForComposition = isResizeFrame
+            waitForComposition = isResizeFrame,
+            hook = layer.pendingDirectSceneHook,
         )
     }
 
@@ -285,6 +464,7 @@ internal class Direct3DRenderer(
     private external fun getDirectXBackBuffer(device: Long, backBufferIndex: Int): Long
     private external fun resizeBuffers(device: Long, width: Int, height: Int)
     private external fun swap(device: Long, isVsyncEnabled: Boolean)
+    private external fun waitForQueueIdle(device: Long)
     private external fun disposeDevice(device: Long)
     private external fun getBufferIndex(device: Long): Int
     private external fun initSwapChain(device: Long, width: Int, height: Int, transparency: Boolean, preferNoneScaling: Boolean)

@@ -1,21 +1,12 @@
 pluginManagement {
     repositories {
-        mavenCentral {
-            url = uri("https://cache-redirector.jetbrains.com/maven-central")
-        }
+        mavenCentral()
         gradlePluginPortal()
     }
 }
 
 dependencyResolutionManagement {
     repositories {
-        maven("https://packages.jetbrains.team/maven/p/cmp/dev") {
-            content {
-                includeGroupByRegex("org.jetbrains.compose.internal.*")
-                includeModuleByRegex("org.jetbrains", ".*space.*")
-            }
-        }
-
         google {
             mavenContent {
                 includeGroupByRegex(".*android.*")
@@ -31,9 +22,7 @@ dependencyResolutionManagement {
             }
         }
 
-        mavenCentral {
-            url = uri("https://cache-redirector.jetbrains.com/maven-central")
-        }
+        mavenCentral()
     }
 
     versionCatalogs {

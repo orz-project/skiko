@@ -6,6 +6,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.*
 import org.jetbrains.skia.Canvas
+import org.jetbrains.skiko.gpu.D3D12HostContext
+import org.jetbrains.skiko.gpu.DeviceLostRenderException
+import org.jetbrains.skiko.gpu.GpuFrameContext
+import org.jetbrains.skiko.gpu.GpuHostContext
+import org.jetbrains.skiko.gpu.GpuHostLifecycleListener
+import org.jetbrains.skiko.gpu.GpuHostLifecycleListeners
+import org.jetbrains.skiko.gpu.GpuScenePlaybackHook
+import org.jetbrains.skiko.gpu.runDirectGpuScene
 import org.jetbrains.skiko.internal.fastForEach
 import org.jetbrains.skiko.renderer.FrameDriver
 import org.jetbrains.skiko.renderer.RenderApiFallbackManager
@@ -342,6 +350,50 @@ actual open class SkiaLayer internal constructor(
 
     actual var renderDelegate: SkikoRenderDelegate? = null
 
+    /**
+     * Optional hook that enables direct GPU scene playback on supported backends (e.g. D3D12)
+     * without CPU `PictureRecorder` deferral.
+     */
+    @Volatile
+    var gpuScenePlaybackHook: GpuScenePlaybackHook? = null
+
+    /**
+     * Current host GPU context exposed by the active renderer, or `null` if unavailable.
+     */
+    val gpuHostContext: GpuHostContext?
+        get() = frameDriver?.gpuHostContext
+
+    private val gpuHostLifecycleListeners = GpuHostLifecycleListeners { gpuHostContext }
+
+    @Volatile
+    internal var pendingDirectSceneHook: GpuScenePlaybackHook? = null
+        private set
+
+    private var pendingDirectNanoTime: Long = 0L
+    private var directFrameCounter: Long = 0L
+    private var isRenderingDirectScene = false
+
+    /**
+     * Registers [listener] for host lifecycle callbacks on the AWT event dispatch thread.
+     * An active host is reported once per registration. A disposal callback is sent only after
+     * the listener has received the corresponding host's ready callback.
+     */
+    fun addGpuHostLifecycleListener(listener: GpuHostLifecycleListener) {
+        gpuHostLifecycleListeners.add(listener)
+    }
+
+    fun removeGpuHostLifecycleListener(listener: GpuHostLifecycleListener) {
+        gpuHostLifecycleListeners.remove(listener)
+    }
+
+    internal fun notifyGpuHostContextReady(context: GpuHostContext) {
+        gpuHostLifecycleListeners.notifyReady(context)
+    }
+
+    internal fun notifyGpuHostContextDisposing(deviceGeneration: Long) {
+        gpuHostLifecycleListeners.notifyDisposing(deviceGeneration)
+    }
+
     actual fun attachTo(container: Any) {
         attachTo(container as JComponent)
     }
@@ -357,6 +409,8 @@ actual open class SkiaLayer internal constructor(
 
     @Volatile
     private var isDisposed = false
+    private var isDisposing = false
+    private var deviceLostRetryPending = false
 
     private val frameDriverManager = RenderApiFallbackManager<FrameDriver>(
         defaultRenderApi = properties.renderApi,
@@ -387,7 +441,14 @@ actual open class SkiaLayer internal constructor(
     private val pictureLock = Any()
 
     private fun init(recreation: Boolean = false) {
+        if (isRenderingDirectScene) {
+            EventQueue.invokeLater {
+                if (isDisposed && isDisplayable) init(recreation)
+            }
+            return
+        }
         isDisposed = false
+        deviceLostRetryPending = false
         backedLayer.init()
         pictureRecorder = PictureRecorder()
         frameDriverManager.findNextWorkingRenderApi(recreation)
@@ -411,17 +472,30 @@ actual open class SkiaLayer internal constructor(
 
     open fun dispose() {
         check(isEventDispatchThread()) { "Method should be called from AWT event dispatch thread" }
-        if (isInited && !isDisposed) {
-            // we should dispose frameDriver first (to cancel `draw` in rendering thread)
+        if (isInited && !isDisposed && !isDisposing) {
+            if (isRenderingDirectScene) {
+                isDisposed = true
+            } else {
+                disposeResources()
+            }
+        }
+    }
+
+    private fun disposeResources() {
+        isDisposing = true
+        try {
             frameDriver?.dispose()
+        } finally {
+            isDisposed = true
+            isDisposing = false
             frameDriverManager.dispose()
+            pendingDirectSceneHook = null
             picture?.instance?.close()
             picture = null
             pictureRecorder?.close()
             pictureRecorder = null
             backedLayer.dispose()
             peerBufferSizeFixJob?.cancel()
-            isDisposed = true
         }
     }
 
@@ -666,6 +740,12 @@ actual open class SkiaLayer internal constructor(
         val intWidth = pictureWidth.toInt()
         val intHeight = pictureHeight.toInt()
 
+        pendingDirectSceneHook = gpuScenePlaybackHook?.takeIf { frameDriver?.supportsDirectGpuScenePlayback == true }
+        if (pendingDirectSceneHook != null) {
+            pendingDirectNanoTime = nanoTime
+            return
+        }
+
         val pictureRecorder = pictureRecorder!!
         val canvas = pictureRecorder.beginRecording(0f, 0f, pictureWidth, pictureHeight).apply {
             clipComponents.fastForEach { component ->
@@ -722,7 +802,9 @@ actual open class SkiaLayer internal constructor(
 
     internal inline fun inDrawScope(forcedSize: Dimension? = null, body: LayerDrawScope.() -> Unit) {
         check(isEventDispatchThread()) { "Method should be called from AWT event dispatch thread" }
+        if (isRenderingDirectScene) return
         check(!isDisposed) { "SkiaLayer is disposed" }
+        val drawingDriver = frameDriver
         try {
             fpsCounter?.tick()
             with(createDrawScope(forcedSize)) {
@@ -731,12 +813,19 @@ actual open class SkiaLayer internal constructor(
         } catch (_: CancellationException) {
             // ignore
         } catch (e: RenderException) {
-            if (!isDisposed) {
-                Logger.warn(e) { "Exception in draw scope" }
-                frameDriverManager.findNextWorkingRenderApi()
-                frameDriver?.renderImmediately()
-            }
+            if (frameDriver === drawingDriver) handleDrawRenderException(e)
         }
+    }
+
+    @PublishedApi
+    internal fun handleDrawRenderException(e: RenderException) {
+        if (isDisposed) return
+        Logger.warn(e) { "Exception in draw scope" }
+        val hasPresentedFrame = (gpuHostContext as? D3D12HostContext)?.hasPresentedFrame == true
+        val shouldRecreate = e is DeviceLostRenderException && (!deviceLostRetryPending || hasPresentedFrame)
+        deviceLostRetryPending = shouldRecreate
+        frameDriverManager.findNextWorkingRenderApi(recreation = shouldRecreate)
+        frameDriver?.renderImmediately()
     }
 
     internal actual fun draw(canvas: Canvas) {
@@ -744,6 +833,76 @@ actual open class SkiaLayer internal constructor(
         lockPicture {
             canvas.drawPicture(it.instance)
         }
+    }
+
+    internal fun renderDirectGpuScene(
+        hook: GpuScenePlaybackHook,
+        hostContext: GpuHostContext,
+        surface: Surface,
+        canvas: Canvas,
+        widthPx: Int,
+        heightPx: Int,
+        flush: () -> Unit,
+        submit: () -> Unit,
+    ) {
+        check(!isDisposed) { "SkiaLayer is disposed" }
+        check(!isRendering) { "A SkiaLayer frame is already rendering" }
+
+        val contentScale = this.contentScale
+        val nanoTime = pendingDirectNanoTime
+        val frame = GpuFrameContext(
+            hostContext = hostContext,
+            canvas = canvas,
+            surface = surface,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            nanoTime = nanoTime,
+            frameNumber = ++directFrameCounter,
+        )
+
+        isRendering = true
+        isRenderingDirectScene = true
+        try {
+            runDirectGpuScene(
+                hook,
+                frame,
+                draw = {
+                    hook.onBeforeSceneDraw(frame)
+                    checkDirectSceneActive()
+                    canvas.runRestoringState {
+                        clipComponents.fastForEach { component ->
+                            cutoutFromClip(component, contentScale)
+                        }
+                        val layerBg = background.rgb
+                        clear(
+                            if (transparency && (frameDriver?.isTransparentBackgroundSupported() == true)) {
+                                layerBg
+                            } else {
+                                layerBg or 0xFF000000.toInt()
+                            }
+                        )
+                        hook.onDirectSceneRender(frame) { targetCanvas ->
+                            checkDirectSceneActive()
+                            renderDelegate?.onRender(targetCanvas, widthPx, heightPx, nanoTime)
+                        }
+                    }
+                    checkDirectSceneActive()
+                    flush()
+                },
+                submit = {
+                    checkDirectSceneActive()
+                    submit()
+                },
+            )
+        } finally {
+            isRenderingDirectScene = false
+            isRendering = false
+            if (isDisposed) disposeResources()
+        }
+    }
+
+    private fun checkDirectSceneActive() {
+        if (isDisposed) throw CancellationException("SkiaLayer disposed during direct GPU scene playback")
     }
 
     private fun <T : Any> lockPicture(action: (PictureHolder) -> T): T? {
@@ -757,9 +916,24 @@ actual open class SkiaLayer internal constructor(
         }
     }
 
-    // Captures current layer as bitmap.
+    /**
+     * Captures the layer as a bitmap. Direct GPU scenes redraw on the EDT and read pixels before
+     * presentation. Returns `null` when called from a direct scene callback or when capture is unavailable.
+     */
     fun screenshot(): Bitmap? {
         check(!isDisposed) { "SkiaLayer is disposed" }
+        if (pendingDirectSceneHook != null || gpuScenePlaybackHook != null) {
+            if (!isEventDispatchThread()) {
+                var result: Result<Bitmap?>? = null
+                EventQueue.invokeAndWait { result = runCatching { screenshot() } }
+                return checkNotNull(result).getOrThrow()
+            }
+            val driver = frameDriver
+            if (pendingDirectSceneHook != null || driver?.supportsDirectGpuScenePlayback == true) {
+                if (isRendering) return null
+                return driver?.screenshot()
+            }
+        }
         return lockPicture { picture ->
             val store = Bitmap()
             val ci = ColorInfo(

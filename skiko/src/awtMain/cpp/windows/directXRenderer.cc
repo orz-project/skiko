@@ -1,6 +1,9 @@
 #ifdef SK_DIRECT3D
 #include <locale>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <Windows.h>
 #include <jawt_md.h>
 #include "jni_helpers.h"
@@ -41,7 +44,8 @@ public:
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcDevice;
     Microsoft::WRL::ComPtr<IDCompositionTarget> dcTarget;
     Microsoft::WRL::ComPtr<IDCompositionVisual> dcVisual;
-    uint64_t fenceValues[BuffersCount];
+    uint64_t fenceValues[BuffersCount] = {};
+    uint64_t nextFenceValue = 1;
     HANDLE fenceEvent = NULL;
     unsigned int bufferIndex;
 
@@ -61,11 +65,38 @@ public:
         device.Reset();
     }
 
-    void initSwapChain(UINT width, UINT height, jboolean transparency, jboolean preferNoneScaling) {
+    HRESULT waitForFenceValue(UINT64 value) {
+        const HRESULT removed = device->GetDeviceRemovedReason();
+        if (FAILED(removed)) return removed;
+        const UINT64 completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed >= value) return S_OK;
+        const HRESULT result = fence->SetEventOnCompletion(value, fenceEvent);
+        if (FAILED(result)) return result;
+        if (WaitForSingleObjectEx(fenceEvent, INFINITE, FALSE) != WAIT_OBJECT_0) return E_FAIL;
+        return device->GetDeviceRemovedReason();
+    }
+
+    HRESULT waitForBuffer(unsigned int index) {
+        return waitForFenceValue(fenceValues[index]);
+    }
+
+    HRESULT waitForQueueIdle() {
+        if (!fence || !fenceEvent) return S_OK;
+        const HRESULT removed = device->GetDeviceRemovedReason();
+        if (FAILED(removed)) return removed;
+        // The Skia fence precedes Present, so retirement needs a new signal at the queue's tail.
+        const UINT64 value = nextFenceValue++;
+        const HRESULT result = queue->Signal(fence.Get(), value);
+        if (FAILED(result)) return result;
+        return waitForFenceValue(value);
+    }
+
+    HRESULT initSwapChain(UINT width, UINT height, jboolean transparency, jboolean preferNoneScaling) {
         Microsoft::WRL::ComPtr<IDXGIFactory4> swapChainFactory4;
         Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain1;
-        CreateDXGIFactory2(0, IID_PPV_ARGS(&swapChainFactory4));
-        HRESULT result = S_OK;
+        HRESULT result = CreateDXGIFactory2(0, IID_PPV_ARGS(&swapChainFactory4));
+        if (FAILED(result)) return result;
         if (transparency) {
             result = CreateSwapChainForComposition(swapChainFactory4.Get(), width, height, swapChain1.GetAddressOf());
         }
@@ -77,11 +108,11 @@ public:
             // NONE is safe only behind the live-resize pre-render, which fills the content at every new size. Otherwise
             // it would expose a hard uncovered edge on any size change (maximize/snap/DPI/async).
             DXGI_SCALING scaling = preferNoneScaling ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
-            CreateSwapChainForHwnd(swapChainFactory4.Get(), width, height, scaling, swapChain1.GetAddressOf());
+            result = CreateSwapChainForHwnd(swapChainFactory4.Get(), width, height, scaling, swapChain1.GetAddressOf());
+            if (FAILED(result)) return result;
         }
         swapChainFactory4->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
-        swapChain1->QueryInterface(IID_PPV_ARGS(&swapChain));
-        swapChainFactory4.Reset();
+        return swapChain1->QueryInterface(IID_PPV_ARGS(&swapChain));
     }
 
 private:
@@ -136,6 +167,7 @@ private:
 // composites a frame we haven't painted yet.
 
 struct LiveResizeState {
+    std::atomic<unsigned int> references{1};
     WNDPROC originalProc = nullptr;
     WNDPROC originalContentProc = nullptr;
     HWND frameHwnd = nullptr;
@@ -145,25 +177,45 @@ struct LiveResizeState {
     SIZE enforcedChildSize = {};    // what the child is held at during a drag; see enforcedChildSizeForResizeStep
     bool inSizeMoveLoop = false;    // WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE, which covers plain moves too
     bool liveResizeEngaged = false; // ...whereas this means an actual resize
-    bool detached = false;          // uninstalled, but a proc we couldn't remove still needs us to forward; see below
+    std::atomic<bool> detached{false}; // a proc we couldn't remove still needs us to forward
 };
 
 static const wchar_t *kLiveResizeStateProp = L"SkikoLiveResizeState";
+static SRWLOCK liveResizeStateLock = SRWLOCK_INIT;
 
-static LiveResizeState *liveResizeStateFor(HWND hWnd)
-{
-    return reinterpret_cast<LiveResizeState *>(GetPropW(hWnd, kLiveResizeStateProp));
+struct LiveResizeStateReleaser {
+    void operator()(LiveResizeState *state) const {
+        if (state->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete state;
+    }
+};
+
+static std::unique_ptr<LiveResizeState, LiveResizeStateReleaser> retainLiveResizeStateFor(HWND hWnd) {
+    AcquireSRWLockShared(&liveResizeStateLock);
+    auto *state = reinterpret_cast<LiveResizeState *>(GetPropW(hWnd, kLiveResizeStateProp));
+    if (state) state->references.fetch_add(1, std::memory_order_relaxed);
+    ReleaseSRWLockShared(&liveResizeStateLock);
+    return std::unique_ptr<LiveResizeState, LiveResizeStateReleaser>(state);
 }
 
-// Points hWnd at [ours] and returns the proc it replaced.
+// Records the original proc before exposing the hook to the window's owning thread.
 // Not SetWindowSubclass, which would chain more cleanly: it must be called from the thread that OWNS the window,
 // and we install from the EDT while the AWT frame HWND belongs to the toolkit thread.
-static WNDPROC installWndProcHook(HWND hWnd, LiveResizeState *state, WNDPROC ours) {
-    if (!hWnd) return nullptr;
-    SetPropW(hWnd, kLiveResizeStateProp, (HANDLE)state);
-    const WNDPROC original = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
-    SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)ours);
-    return original;
+static bool installWndProcHook(HWND hWnd, LiveResizeState *state, WNDPROC ours, WNDPROC& original) {
+    if (!hWnd) return false;
+    original = (WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC);
+    if (!original) return false;
+    AcquireSRWLockExclusive(&liveResizeStateLock);
+    const bool propertyInstalled = SetPropW(hWnd, kLiveResizeStateProp, (HANDLE)state) != FALSE;
+    ReleaseSRWLockExclusive(&liveResizeStateLock);
+    if (!propertyInstalled) return false;
+    SetLastError(ERROR_SUCCESS);
+    if (SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)ours) == 0 && GetLastError() != ERROR_SUCCESS) {
+        AcquireSRWLockExclusive(&liveResizeStateLock);
+        RemovePropW(hWnd, kLiveResizeStateProp);
+        ReleaseSRWLockExclusive(&liveResizeStateLock);
+        return false;
+    }
+    return true;
 }
 
 // Undoes installWndProcHook. Returns whether successful.
@@ -172,8 +224,13 @@ static bool uninstallWndProcHook(HWND hWnd, WNDPROC ours, WNDPROC original) {
     if ((WNDPROC)GetWindowLongPtrW(hWnd, GWLP_WNDPROC) != ours) {
         return false;
     }
-    SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)original);
+    SetLastError(ERROR_SUCCESS);
+    if (SetWindowLongPtrW(hWnd, GWLP_WNDPROC, (LONG_PTR)original) == 0 && GetLastError() != ERROR_SUCCESS) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&liveResizeStateLock);
     RemovePropW(hWnd, kLiveResizeStateProp);
+    ReleaseSRWLockExclusive(&liveResizeStateLock);
     return true;
 }
 
@@ -192,45 +249,65 @@ static JNIEnv *getJniEnv() {
     return env;
 }
 
+static jobject retainLiveResizeRenderer(JNIEnv *env, LiveResizeState *state) {
+    AcquireSRWLockShared(&liveResizeStateLock);
+    const jobject renderer = state->renderer ? env->NewLocalRef(state->renderer) : nullptr;
+    ReleaseSRWLockShared(&liveResizeStateLock);
+    return renderer;
+}
+
+static void releaseLiveResizeRenderer(JNIEnv *env, LiveResizeState *state) {
+    AcquireSRWLockExclusive(&liveResizeStateLock);
+    if (state->renderer) env->DeleteGlobalRef(state->renderer);
+    state->renderer = nullptr;
+    ReleaseSRWLockExclusive(&liveResizeStateLock);
+}
+
 static void javaOnLiveResizeStarted(LiveResizeState *s) {
-    if (!s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
+    const jobject renderer = retainLiveResizeRenderer(env, s);
+    if (!renderer) return;
     static jmethodID mid = nullptr;
     if (!mid) {
-        jclass cls = env->GetObjectClass(s->renderer);
+        jclass cls = env->GetObjectClass(renderer);
         mid = env->GetMethodID(cls, "onLiveResizeStarted", "()V");
         env->DeleteLocalRef(cls);
     }
-    if (mid) env->CallVoidMethod(s->renderer, mid);
+    if (mid) env->CallVoidMethod(renderer, mid);
+    env->DeleteLocalRef(renderer);
     if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
 }
 
 static void javaOnLiveResizeEnded(LiveResizeState *s) {
-    if (!s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
+    const jobject renderer = retainLiveResizeRenderer(env, s);
+    if (!renderer) return;
     static jmethodID mid = nullptr;
     if (!mid) {
-        jclass cls = env->GetObjectClass(s->renderer);
+        jclass cls = env->GetObjectClass(renderer);
         mid = env->GetMethodID(cls, "onLiveResizeEnded", "()V");
         env->DeleteLocalRef(cls);
     }
-    if (mid) env->CallVoidMethod(s->renderer, mid);
+    if (mid) env->CallVoidMethod(renderer, mid);
+    env->DeleteLocalRef(renderer);
     if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
 }
 
 static void javaDrawFrameWhileLiveResizing(LiveResizeState *s, bool isResizeFrame) {
-    if (!s->renderer) return;
     JNIEnv *env = getJniEnv();
     if (!env) return;
+    const jobject renderer = retainLiveResizeRenderer(env, s);
+    if (!renderer) return;
     static jmethodID mid = nullptr;
     if (!mid) {
-        jclass cls = env->GetObjectClass(s->renderer);
+        jclass cls = env->GetObjectClass(renderer);
         mid = env->GetMethodID(cls, "drawFrameWhileLiveResizing", "(IIZ)V");
         env->DeleteLocalRef(cls);
     }
-    if (mid) env->CallVoidMethod(s->renderer, mid, (jint)s->lastFrameClientSize.cx, (jint)s->lastFrameClientSize.cy, (jboolean)isResizeFrame);
+    if (mid) env->CallVoidMethod(renderer, mid, (jint)s->lastFrameClientSize.cx, (jint)s->lastFrameClientSize.cy, (jboolean)isResizeFrame);
+    env->DeleteLocalRef(renderer);
     if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
 }
 
@@ -249,8 +326,11 @@ static void applyEnforcedChildSize(LiveResizeState *s) {
 // DXGI clips the presented buffer to the child, so the child's size AT THE PRESENT bounds what reaches the screen.
 // This prevents the wrong size from being applied to the child during live resize.
 static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    LiveResizeState *s = liveResizeStateFor(hWnd);
+    auto state = retainLiveResizeStateFor(hWnd);
+    LiveResizeState *s = state.get();
     if (!s || s->detached) return forwardToOriginal(s ? s->originalContentProc : nullptr, hWnd, msg, wParam, lParam);
+    const WNDPROC original = s->originalContentProc;
+    const bool clearChildRegion = msg == WM_WINDOWPOSCHANGED && s->liveResizeEngaged;
     if (msg == WM_WINDOWPOSCHANGING && s->liveResizeEngaged) {
         WINDOWPOS *p = (WINDOWPOS *)lParam;
         if (!(p->flags & SWP_NOSIZE))
@@ -259,8 +339,8 @@ static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wPa
             p->cy = static_cast<int>(s->enforcedChildSize.cy);
         }
     }
-    const LRESULT result = forwardToOriginal(s->originalContentProc, hWnd, msg, wParam, lParam);
-    if (msg == WM_WINDOWPOSCHANGED && s->liveResizeEngaged) {
+    const LRESULT result = forwardToOriginal(original, hWnd, msg, wParam, lParam);
+    if (clearChildRegion && !s->detached) {
         // AWT can leave a stale child region during live resize, causing visual artifacts.
         SetWindowRgn(hWnd, nullptr, FALSE);
     }
@@ -268,8 +348,11 @@ static LRESULT CALLBACK LiveResizeContentWndProc(HWND hWnd, UINT msg, WPARAM wPa
 }
 
 static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    LiveResizeState *s = liveResizeStateFor(hWnd);
+    auto state = retainLiveResizeStateFor(hWnd);
+    LiveResizeState *s = state.get();
     if (!s || s->detached) return forwardToOriginal(s ? s->originalProc : nullptr, hWnd, msg, wParam, lParam);
+    // Synchronous window and Java callbacks can retire this renderer while its WndProc is active.
+    const WNDPROC original = s->originalProc;
     switch (msg)
     {
         case WM_ERASEBKGND:
@@ -285,7 +368,8 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             break;
         }
         case WM_NCCALCSIZE: {
-            LRESULT r = forwardToOriginal(s->originalProc, hWnd, msg, wParam, lParam);
+            LRESULT r = forwardToOriginal(original, hWnd, msg, wParam, lParam);
+            if (s->detached) return r;
             // isPumpingEdt(): our own render re-enters here, because the EDT's SetWindowPos is SENT back to this
             // thread. Starting a second round-trip would deadlock against the EDT already blocked in SendMessage.
             if (s->inSizeMoveLoop && wParam && !isPumpingEdt())
@@ -294,6 +378,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 {
                     s->liveResizeEngaged = true;
                     javaOnLiveResizeStarted(s); // must quiesce the async EDT renders before the first render here
+                    if (s->detached) return r;
                 }
                 NCCALCSIZE_PARAMS *p = (NCCALCSIZE_PARAMS *)lParam;
                 RECT c = p->rgrc[0];
@@ -305,6 +390,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 );
                 s->lastFrameClientSize = pendingSize;
                 applyEnforcedChildSize(s);
+                if (s->detached) return r;
                 javaDrawFrameWhileLiveResizing(s, /*isResizeFrame*/ true);
             }
             return r;
@@ -319,6 +405,7 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 ValidateRect(hWnd, nullptr); // before rendering, so the re-arm below isn't cleared
                 // A hold is where Swing's async doLayout lands, so the size has to be re-asserted here too.
                 applyEnforcedChildSize(s);
+                if (s->detached) return 0;
                 javaDrawFrameWhileLiveResizing(s, /*isResizeFrame*/ false);
                 return 0;
             }
@@ -332,12 +419,13 @@ static LRESULT CALLBACK LiveResizeWndProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                     RECT rc; GetClientRect(hWnd, &rc);
                     SetWindowPos(s->contentHwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    if (s->detached) break;
                 }
                 javaOnLiveResizeEnded(s);
             }
             break;
     }
-    return forwardToOriginal(s->originalProc, hWnd, msg, wParam, lParam);
+    return forwardToOriginal(original, hWnd, msg, wParam, lParam);
 }
 // ===================== end Direct3D synchronous live-resize =====================
 
@@ -575,7 +663,9 @@ extern "C"
         __try
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            d3dDevice->initSwapChain((UINT) width, (UINT) height, transparency, preferNoneScaling);
+            if (FAILED(d3dDevice->initSwapChain((UINT) width, (UINT) height, transparency, preferNoneScaling))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Creating the swap chain failed");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -589,13 +679,14 @@ extern "C"
         __try
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            for (int i = 0; i < BuffersCount; i++)
-            {
-                d3dDevice->fenceValues[i] = 10000;
+            if (FAILED(d3dDevice->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d3dDevice->fence)))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "CreateFence failed");
+                return;
             }
-            d3dDevice->device->CreateFence(d3dDevice->fenceValues[0], D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d3dDevice->fence));
             d3dDevice->fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-            SkASSERT(d3dDevice->fenceEvent);
+            if (!d3dDevice->fenceEvent) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "CreateEvent failed");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -621,8 +712,10 @@ extern "C"
         JNIEnv *env, jobject renderer, jlong devicePtr, jint backBufferIndex)
     {
         DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-        if (!d3dDevice->buffers[backBufferIndex]) {
-            d3dDevice->swapChain->GetBuffer(backBufferIndex, IID_PPV_ARGS(&d3dDevice->buffers[backBufferIndex]));
+        if (!d3dDevice->buffers[backBufferIndex] &&
+            FAILED(d3dDevice->swapChain->GetBuffer(backBufferIndex, IID_PPV_ARGS(&d3dDevice->buffers[backBufferIndex])))) {
+            throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "GetBuffer failed");
+            return 0;
         }
         return toJavaPointer(d3dDevice->buffers[backBufferIndex].Get());
     }
@@ -651,14 +744,15 @@ extern "C"
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
             for (int i = 0; i < BuffersCount; i++)
             {
-                if (d3dDevice->fence->GetCompletedValue() < d3dDevice->fenceValues[i])
-                {
-                    d3dDevice->fence->SetEventOnCompletion(d3dDevice->fenceValues[i], d3dDevice->fenceEvent);
-                    WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
+                if (FAILED(d3dDevice->waitForBuffer(i))) {
+                    throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Waiting for the back buffer failed");
+                    return;
                 }
                 d3dDevice->buffers[i].Reset();
             }
-            d3dDevice->swapChain->ResizeBuffers(BuffersCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+            if (FAILED(d3dDevice->swapChain->ResizeBuffers(BuffersCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "ResizeBuffers failed");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -673,9 +767,31 @@ extern "C"
         {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
             // 1 value in [Present(1, 0)] enables vblank wait so this is how vertical sync works in DirectX.
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
-            d3dDevice->swapChain->Present((int)isVsyncEnabled, 0);
-            d3dDevice->queue->Signal(d3dDevice->fence.Get(), fenceValue);
+            if (FAILED(d3dDevice->swapChain->Present((int)isVsyncEnabled, 0))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Present failed");
+                return;
+            }
+            const UINT64 fenceValue = d3dDevice->nextFenceValue++;
+            if (FAILED(d3dDevice->queue->Signal(d3dDevice->fence.Get(), fenceValue))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Queue Signal failed");
+                return;
+            }
+            d3dDevice->fenceValues[d3dDevice->bufferIndex] = fenceValue;
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER) {
+            auto code = GetExceptionCode();
+            throwJavaRenderExceptionByExceptionCode(env, __FUNCTION__, code);
+        }
+    }
+
+    JNIEXPORT void JNICALL Java_org_jetbrains_skiko_renderer_Direct3DRenderer_waitForQueueIdle(
+        JNIEnv *env, jobject renderer, jlong devicePtr)
+    {
+        __try {
+            DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
+            if (FAILED(d3dDevice->waitForQueueIdle())) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Waiting for the presentation queue failed");
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
             auto code = GetExceptionCode();
@@ -695,14 +811,11 @@ extern "C"
     {
         __try {
             DirectXDevice *d3dDevice = fromJavaPointer<DirectXDevice *>(devicePtr);
-            const UINT64 fenceValue = d3dDevice->fenceValues[d3dDevice->bufferIndex];
             d3dDevice->bufferIndex = d3dDevice->swapChain->GetCurrentBackBufferIndex();
-            if (d3dDevice->fence->GetCompletedValue() < fenceValue)
-            {
-                d3dDevice->fence->SetEventOnCompletion(fenceValue, d3dDevice->fenceEvent);
-                WaitForSingleObjectEx(d3dDevice->fenceEvent, INFINITE, FALSE);
+            if (FAILED(d3dDevice->waitForBuffer(d3dDevice->bufferIndex))) {
+                throwJavaRenderExceptionWithMessage(env, __FUNCTION__, "Waiting for the back buffer failed");
+                return 0;
             }
-            d3dDevice->fenceValues[d3dDevice->bufferIndex] = fenceValue + 1;
             return d3dDevice->bufferIndex;
         }
         __except(EXCEPTION_EXECUTE_HANDLER) {
@@ -738,14 +851,28 @@ extern "C"
     {
         HWND top = GetAncestor(fromJavaPointer<HWND>(windowPtr), GA_ROOT);
         if (!top) return 0;
-        if (liveResizeStateFor(top)) return 0; // a second install would capture our own proc and recurse forever
+        if (retainLiveResizeStateFor(top)) return 0; // a second install would capture our own proc and recurse forever
 
         LiveResizeState *state = new LiveResizeState();
         state->frameHwnd = top;
         state->contentHwnd = fromJavaPointer<HWND>(contentPtr);
         state->renderer = env->NewGlobalRef(renderer);
-        state->originalProc = installWndProcHook(top, state, LiveResizeWndProc);
-        state->originalContentProc = installWndProcHook(state->contentHwnd, state, LiveResizeContentWndProc);
+        if (!state->renderer) {
+            LiveResizeStateReleaser{}(state);
+            return 0;
+        }
+        if (!installWndProcHook(top, state, LiveResizeWndProc, state->originalProc)) {
+            releaseLiveResizeRenderer(env, state);
+            LiveResizeStateReleaser{}(state);
+            return 0;
+        }
+        if (!installWndProcHook(state->contentHwnd, state, LiveResizeContentWndProc, state->originalContentProc)) {
+            state->detached = true;
+            const bool frameUnhooked = uninstallWndProcHook(top, LiveResizeWndProc, state->originalProc);
+            releaseLiveResizeRenderer(env, state);
+            if (frameUnhooked) LiveResizeStateReleaser{}(state);
+            return 0;
+        }
         return toJavaPointer(state);
     }
 
@@ -754,19 +881,15 @@ extern "C"
     {
         LiveResizeState *state = fromJavaPointer<LiveResizeState *>(handle);
         if (!state) return;
+        state->detached = true;
         const bool frameUnhooked = uninstallWndProcHook(state->frameHwnd, LiveResizeWndProc, state->originalProc);
         const bool contentUnhooked =
             uninstallWndProcHook(state->contentHwnd, LiveResizeContentWndProc, state->originalContentProc);
         // A proc we couldn't unlink is still in the window's chain, so the state has to outlive us for it to forward
         // through. So instead of deleting the state, we mark it as detached. It leaks the state object, but it's
         // better than the alternative
-        state->detached = !frameUnhooked || !contentUnhooked;
-        if (state->renderer) env->DeleteGlobalRef(state->renderer);
-        state->renderer = nullptr;
-        if (!state->detached)
-        {
-            delete state;
-        }
+        releaseLiveResizeRenderer(env, state);
+        if (frameUnhooked && contentUnhooked) LiveResizeStateReleaser{}(state);
     }
 }
 
