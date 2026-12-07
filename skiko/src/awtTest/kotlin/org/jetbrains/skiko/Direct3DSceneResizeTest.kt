@@ -21,7 +21,8 @@ class Direct3DSceneResizeTest {
         assumeTrue(hostOs == OS.Windows && !GraphicsEnvironment.isHeadless())
         var direct3DAvailable = false
         SwingUtilities.invokeAndWait {
-            val window = JFrame()
+            // Decorated Windows frames clamp these small sizes to the system minimum width.
+            val window = JFrame().apply { isUndecorated = true }
             val layer = SkiaLayer(renderApi = GraphicsApi.DIRECT3D)
             var color = Color.RED
             var renderCount = 0
@@ -40,6 +41,7 @@ class Direct3DSceneResizeTest {
                 window.add(layer)
                 window.pack()
                 window.isVisible = true
+                assertEquals(layer.preferredSize, layer.size)
                 layer.renderImmediately()
                 val host = layer.gpuHostContext as? D3D12HostContext
                 if (host?.hasPresentedFrame != true) return@invokeAndWait
@@ -53,6 +55,7 @@ class Direct3DSceneResizeTest {
                 }
                 layer.preferredSize = Dimension(96, 72)
                 window.pack()
+                assertEquals(layer.preferredSize, layer.size)
                 color = Color.BLUE
                 checkNotNull(layer.screenshot()).use { bitmap ->
                     assertEquals((layer.width * layer.contentScale).toInt(), bitmap.width)
@@ -75,7 +78,8 @@ class Direct3DSceneResizeTest {
         assumeTrue(hostOs == OS.Windows && !GraphicsEnvironment.isHeadless())
         var direct3DAvailable = false
         SwingUtilities.invokeAndWait {
-            val window = JFrame()
+            // Decorated Windows frames clamp these small sizes to the system minimum width.
+            val window = JFrame().apply { isUndecorated = true }
             val layer = SkiaLayer(renderApi = GraphicsApi.DIRECT3D)
             var lastSubmittedSize = Dimension()
             layer.gpuScenePlaybackHook = object : GpuScenePlaybackHook {
@@ -90,6 +94,7 @@ class Direct3DSceneResizeTest {
                 window.add(layer)
                 window.pack()
                 window.isVisible = true
+                assertEquals(layer.preferredSize, layer.size)
                 layer.renderImmediately()
 
                 val firstHost = layer.gpuHostContext as? D3D12HostContext
@@ -99,12 +104,20 @@ class Direct3DSceneResizeTest {
 
                 layer.preferredSize = Dimension(96, 72)
                 window.pack()
+                assertEquals(layer.preferredSize, layer.size)
                 layer.renderImmediately()
 
                 assertEquals(GraphicsApi.DIRECT3D, layer.renderApi)
                 assertSame(firstHost, layer.gpuHostContext)
                 assertTrue(lastSubmittedSize.width > firstSize.width)
                 assertTrue(lastSubmittedSize.height > firstSize.height)
+                assertEquals(
+                    Dimension(
+                        (layer.width * layer.contentScale).toInt(),
+                        (layer.height * layer.contentScale).toInt()
+                    ),
+                    lastSubmittedSize
+                )
             } finally {
                 layer.dispose()
                 window.dispose()
