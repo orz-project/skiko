@@ -112,8 +112,8 @@ internal class Direct3DRenderer(
             gpuHostContext.also { gpuHostContext = null }
         }
         if (currentHost != null) {
-            dispose { currentHost.retireNativeState() }
             dispose { layer.notifyGpuHostContextDisposing(deviceGeneration) }
+            dispose { currentHost.retireNativeState() }
         }
 
         // The swap chain must be destroyed before another renderer can present to this HWND.
