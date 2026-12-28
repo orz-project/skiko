@@ -1,8 +1,10 @@
 package org.jetbrains.skiko.renderer
 
 import kotlinx.coroutines.runBlocking
+import org.jetbrains.skia.Bitmap
 import org.jetbrains.skiko.ExperimentalSkikoApi
 import org.jetbrains.skiko.SkiaLayer
+import org.jetbrains.skiko.gpu.GpuHostContext
 import org.jetbrains.skiko.renderTime
 import java.awt.Dimension
 import javax.swing.SwingUtilities
@@ -64,6 +66,9 @@ internal class FrameDriver(
     }
 
     val renderInfo: String get() = renderer.renderInfo
+    val supportsDirectGpuScenePlayback: Boolean get() = renderer.supportsDirectGpuScenePlayback
+    val gpuHostContext: GpuHostContext? get() = renderer.gpuHostContext
+    fun screenshot(): Bitmap? = if (isDisposed) null else renderer.screenshot()
     fun isTransparentBackgroundSupported(): Boolean = renderer.isTransparentBackgroundSupported()
 
     val presentsOnLayout: Boolean get() = renderer.presentsOnResize && !isPlatformDrivingFrames
