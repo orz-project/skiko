@@ -61,6 +61,7 @@ import org.jetbrains.skiko.build.cpp.CompileSkikoObjCTask
 import org.jetbrains.skiko.build.cpp.findWindowsSdkPaths
 import org.jetbrains.skiko.build.dependencies.SkikoDependencyScope
 import org.jetbrains.skiko.build.dependencies.registerAdditionalLibraries
+import org.jetbrains.skiko.build.publishing.AssembleIvyReleaseTask
 import org.jetbrains.skiko.build.publishing.declarePublications
 import org.jetbrains.skiko.build.utils.Arch
 import org.jetbrains.skiko.build.utils.OS
@@ -69,6 +70,7 @@ import org.jetbrains.skiko.build.utils.SkikoArtifacts
 import org.jetbrains.skiko.build.utils.SkikoProperties
 import org.jetbrains.skiko.build.utils.hostOs
 import org.jetbrains.skiko.build.utils.joinToTitleCamelCase
+import org.jetbrains.skiko.build.utils.targetId
 import org.jetbrains.skiko.build.utils.wasmImports
 
 plugins {
@@ -260,8 +262,9 @@ allprojects {
 }
 
 repositories {
-    mavenCentral {
-        url = uri("https://cache-redirector.jetbrains.com/maven-central")
+    mavenCentral()
+    maven {
+        url = uri("https://repo1.maven.org/maven2")
     }
     google()
 }
@@ -590,6 +593,42 @@ tasks.register("printSkiaVersion") {
     description = "Print resolved Skia version"
     doLast {
         println(skiko.skiaVersionFromEnvOrProperties)
+    }
+}
+
+if (supportAwt) {
+    val ivyDeployVersion = skiko.deployVersion
+    val runtimeTargetId = targetId(hostOs, skiko.targetArch)
+    val runtimeTargetSuffix = joinToTitleCamelCase(hostOs.id, skiko.targetArch.id)
+    val ivyFamilies = listOf("skiko", "skiko-ganesh", "skiko-platform")
+    val ivyArtifactIds = ivyFamilies.flatMap { family ->
+        listOf(
+            family,
+            "$family-awt",
+            "$family-awt-runtime-$runtimeTargetId",
+        )
+    }
+
+    tasks.register<AssembleIvyReleaseTask>("assembleIvyRelease") {
+        group = "publishing"
+        description = "Assemble flat Gradle Ivy release artifacts, POMs, Ivy XML descriptors, and SHA-256 checksums."
+
+        dependsOn(
+            "publishAwtPublicationToBuildRepoRepository",
+            "publishKotlinMultiplatformPublicationToBuildRepoRepository",
+            ":skiko-ganesh:publishAwtPublicationToBuildRepoRepository",
+            ":skiko-ganesh:publishKotlinMultiplatformPublicationToBuildRepoRepository",
+            ":skiko-platform:publishAwtPublicationToBuildRepoRepository",
+            ":skiko-platform:publishKotlinMultiplatformPublicationToBuildRepoRepository",
+            ":runtime-publications:publishSkikoJvmRuntime${runtimeTargetSuffix}PublicationToBuildRepoRepository",
+            ":runtime-publications:publishSkikoGaneshJvmRuntime${runtimeTargetSuffix}PublicationToBuildRepoRepository",
+            ":runtime-publications:publishSkikoPlatformJvmRuntime${runtimeTargetSuffix}PublicationToBuildRepoRepository",
+        )
+
+        buildRepoOrgDir.set(layout.buildDirectory.dir("repo/org/jetbrains/skiko"))
+        outputDir.set(layout.buildDirectory.dir("ivy-release/$ivyDeployVersion"))
+        artifactIds.set(ivyArtifactIds)
+        deployVersion.set(ivyDeployVersion)
     }
 }
 
